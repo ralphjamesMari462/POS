@@ -7,6 +7,12 @@ if (is_post()) {
     $categoryId = (int)($_POST['category_id'] ?? 0);
     $price = (float)($_POST['price'] ?? 0);
     $stock = (int)($_POST['stock'] ?? 0);
+    
+    // Validate stock - prevent negative values
+    if ($stock < 0) {
+        flash('error', 'Stock cannot be negative. Setting stock to 0.');
+        $stock = 0;
+    }
 
     if ($name === '' || $categoryId === 0) {
         flash('error', 'Product name and category are required.');
@@ -105,7 +111,11 @@ $products = $conn->query('
                 </div>
                 <div class="form-group" style="margin-bottom: 0;">
                     <label class="form-label">Price</label>
-                    <input class="form-control" type="number" step="0.01" name="price" required value="<?php echo $editItem['price'] ?? '0'; ?>" placeholder="0.00">
+                    <input class="form-control" type="number" step="0.01" min="0" name="price" required value="<?php echo $editItem['price'] ?? '0'; ?>" placeholder="0.00">
+                </div>
+                <div class="form-group" style="margin-bottom: 0;">
+                    <label class="form-label">Stock</label>
+                    <input class="form-control" type="number" min="0" name="stock" required value="<?php echo $editItem['stock'] ?? '0'; ?>" placeholder="0">
                 </div>
 
                 <div class="form-group" style="display: flex; gap: var(--spacing-md); align-items: flex-end; margin-bottom: 0;">
@@ -155,8 +165,12 @@ $products = $conn->query('
                                     <td><?php echo sanitize($p['category_name']); ?></td>
                                     <td><strong>$<?php echo number_format($p['price'], 2); ?></strong></td>
                                     <td>
-                                        <span style="padding: 4px 8px; border-radius: var(--radius-sm); background: <?php echo $p['stock'] > 10 ? 'var(--success-light)' : 'var(--warning-light)'; ?>; color: <?php echo $p['stock'] > 10 ? '#065f46' : '#92400e'; ?>; font-weight: 600;">
-                                            <?php echo $p['stock']; ?>
+                                        <?php 
+                                        // Ensure stock display is never negative
+                                        $displayStock = max(0, $p['stock']);
+                                        ?>
+                                        <span style="padding: 4px 8px; border-radius: var(--radius-sm); background: <?php echo $displayStock > 10 ? 'var(--success-light)' : 'var(--warning-light)'; ?>; color: <?php echo $displayStock > 10 ? '#065f46' : '#92400e'; ?>; font-weight: 600;">
+                                            <?php echo $displayStock; ?>
                                         </span>
                                     </td>
                                     <td><?php echo date('M d, Y', strtotime($p['created_at'])); ?></td>

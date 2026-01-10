@@ -48,6 +48,7 @@ $customers = $conn->query('SELECT customer_id, customer_name FROM customers ORDE
 if (is_post() && isset($_POST['add_to_cart'])) {
     $productId = (int)($_POST['product_id'] ?? 0);
     $qty = (int)($_POST['quantity'] ?? 0);
+    
     if ($productId === 0 || $qty <= 0) {
         flash('error', 'Select a product and quantity.');
     } else {
@@ -59,12 +60,26 @@ if (is_post() && isset($_POST['add_to_cart'])) {
                     header('Location: index.php?page=sales');
                     exit;
                 }
-                $_SESSION['cart'][$productId] = [
-                    'product_id' => $productId,
-                    'product_name' => $p['product_name'],
-                    'price' => (float)$p['price'],
-                    'quantity' => $qty,
-                ];
+                
+                // Check if product already in cart
+                if (isset($_SESSION['cart'][$productId])) {
+                    // Update quantity if already exists
+                    $newQty = $_SESSION['cart'][$productId]['quantity'] + $qty;
+                    if ($newQty > $p['stock']) {
+                        flash('error', 'Total quantity exceeds stock for ' . $p['product_name']);
+                        header('Location: index.php?page=sales');
+                        exit;
+                    }
+                    $_SESSION['cart'][$productId]['quantity'] = $newQty;
+                } else {
+                    // Add new item
+                    $_SESSION['cart'][$productId] = [
+                        'product_id' => $productId,
+                        'product_name' => $p['product_name'],
+                        'price' => (float)$p['price'],
+                        'quantity' => $qty,
+                    ];
+                }
                 flash('success', 'Added to cart.');
                 break;
             }
@@ -79,6 +94,44 @@ if (isset($_GET['remove'])) {
     $pid = (int)$_GET['remove'];
     unset($_SESSION['cart'][$pid]);
     flash('success', 'Item removed.');
+    header('Location: index.php?page=sales');
+    exit;
+}
+
+// Update quantity
+if (is_post() && isset($_POST['update_cart'])) {
+    $productId = (int)($_POST['product_id'] ?? 0);
+    $qty = (int)($_POST['quantity'] ?? 0);
+    
+    if ($productId === 0) {
+        flash('error', 'Invalid product.');
+    } elseif ($qty <= 0) {
+        // Remove if quantity is 0 or negative
+        unset($_SESSION['cart'][$productId]);
+        flash('success', 'Item removed.');
+    } else {
+        // Check stock
+        foreach ($products as $p) {
+            if ((int)$p['product_id'] === $productId) {
+                if ($qty > $p['stock']) {
+                    flash('error', 'Not enough stock for ' . $p['product_name']);
+                    header('Location: index.php?page=sales');
+                    exit;
+                }
+                $_SESSION['cart'][$productId]['quantity'] = $qty;
+                flash('success', 'Cart updated.');
+                break;
+            }
+        }
+    }
+    header('Location: index.php?page=sales');
+    exit;
+}
+
+// Clear cart
+if (isset($_GET['clear_cart'])) {
+    $_SESSION['cart'] = [];
+    flash('success', 'Cart cleared.');
     header('Location: index.php?page=sales');
     exit;
 }
@@ -166,7 +219,7 @@ if (is_post() && isset($_POST['checkout'])) {
     }
 
     $_SESSION['cart'] = [];
-    flash('success', 'Sale completed.');
+    flash('success', 'Sale completed. Sale ID: ' . $saleId);
     header('Location: index.php?page=sales');
     exit;
 }
@@ -188,40 +241,114 @@ $recentSales = $conn->query('
     </div>
 
     <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: var(--spacing-lg); margin-bottom: var(--spacing-xl);">
-        <div class="card">
-            <div class="card-header">
-                <i class="bi bi-cart-plus"></i> Add to Cart
+        <!-- Product Selection Grid -->
+        <div class="card" style="display: flex; flex-direction: column;">
+            <div class="card-header" style="display: flex; justify-content: space-between; align-items: center;">
+                <div>
+                    <i class="bi bi-grid-3x3-gap"></i> Products
+                </div>
+                <div style="font-size: 0.9rem; color: var(--text-muted);">
+                    <?php echo count($products); ?> products available
+                </div>
             </div>
-            <div class="card-body">
-                <form method="post">
-                    <input type="hidden" name="add_to_cart" value="1">
-                    <div class="form-group">
-                        <label class="form-label">Product</label>
-                        <select class="form-select" name="product_id" required>
-                            <option value="">Select product</option>
-                            <?php foreach ($products as $p): ?>
-                                <option value="<?php echo $p['product_id']; ?>">
-                                    <?php echo sanitize($p['product_name']); ?> (Stock: <?php echo $p['stock']; ?>)
-                                </option>
-                            <?php endforeach; ?>
-                        </select>
+            <div class="card-body" style="flex: 1; overflow-y: auto; padding: var(--spacing-md);">
+                <?php if (empty($products)): ?>
+                    <div class="text-center text-muted" style="padding: var(--spacing-xl);">
+                        <i class="bi bi-box-seam" style="font-size: var(--font-size-3xl); display: block; margin-bottom: var(--spacing-md); opacity: 0.5;"></i>
+                        <p>No products available. Add products first.</p>
                     </div>
-                    <div class="form-group">
-                        <label class="form-label">Quantity</label>
-                        <input class="form-control" type="number" name="quantity" min="1" required placeholder="Enter quantity">
+                <?php else: ?>
+                    <!-- Quantity Input Form (Fixed at top) -->
+                    <div class="card" style="margin-bottom: var(--spacing-md); background: var(--bg-secondary); border: 1px solid var(--border-color);">
+                        <div class="card-body" style="padding: var(--spacing-md);">
+                            <form method="post" id="addToCartForm">
+                                <input type="hidden" name="add_to_cart" value="1">
+                                <input type="hidden" name="product_id" id="selected_product_id" value="">
+                                
+                                <div style="display: flex; gap: var(--spacing-md); align-items: flex-end;">
+                                    <div style="flex: 1;">
+                                        <label class="form-label">Selected Product</label>
+                                        <div id="selectedProductName" style="padding: var(--spacing-sm) var(--spacing-md); background: white; border: 1px solid var(--border-color); border-radius: var(--radius-sm); min-height: 38px; display: flex; align-items: center;">
+                                            <span style="color: var(--text-muted);">Click a product below to select</span>
+                                        </div>
+                                    </div>
+                                    <div style="width: 120px;">
+                                        <label class="form-label">Quantity</label>
+                                        <input class="form-control" type="number" name="quantity" id="product_quantity" min="1" value="1" required>
+                                    </div>
+                                    <div>
+                                        <button class="btn btn-primary" type="submit" id="addToCartBtn" disabled>
+                                            <i class="bi bi-cart-plus"></i> Add
+                                        </button>
+                                    </div>
+                                </div>
+                            </form>
+                        </div>
                     </div>
-                    <button class="btn btn-primary w-100" type="submit">
-                        <i class="bi bi-plus-circle"></i> Add to Cart
-                    </button>
-                </form>
+                    
+                    <!-- Products Grid -->
+                    <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--spacing-md);">
+                        <?php foreach ($products as $p): 
+                            $inCart = isset($_SESSION['cart'][$p['product_id']]);
+                            $cartQty = $inCart ? $_SESSION['cart'][$p['product_id']]['quantity'] : 0;
+                            $maxQty = $p['stock'] - $cartQty;
+                        ?>
+                            <div class="product-card" 
+                                 data-product-id="<?php echo $p['product_id']; ?>"
+                                 data-product-name="<?php echo sanitize($p['product_name']); ?>"
+                                 data-price="<?php echo $p['price']; ?>"
+                                 data-stock="<?php echo $p['stock']; ?>"
+                                 data-max-qty="<?php echo $maxQty; ?>"
+                                 style="border: 1px solid var(--border-color); border-radius: var(--radius-md); padding: var(--spacing-md); cursor: pointer; transition: all 0.2s; background: white;"
+                                 onclick="selectProduct(this)">
+                                <div style="display: flex; justify-content: space-between; align-items: start; margin-bottom: var(--spacing-sm);">
+                                    <div>
+                                        <div style="font-weight: 600; font-size: 0.95rem; margin-bottom: 2px; color: var(--text-primary);">
+                                            <?php echo sanitize($p['product_name']); ?>
+                                        </div>
+                                        <div style="font-size: 0.85rem; color: var(--text-muted);">
+                                            Stock: <?php echo $p['stock']; ?>
+                                        </div>
+                                    </div>
+                                    <?php if ($inCart): ?>
+                                        <span class="badge" style="background: var(--success-light); color: var(--success-dark); font-size: 0.75rem; padding: 2px 6px;">
+                                            <?php echo $cartQty; ?> in cart
+                                        </span>
+                                    <?php endif; ?>
+                                </div>
+                                
+                                <div style="display: flex; justify-content: space-between; align-items: center; margin-top: var(--spacing-sm);">
+                                    <div style="font-weight: 700; color: var(--primary-600); font-size: 1.1rem;">
+                                        $<?php echo number_format($p['price'], 2); ?>
+                                    </div>
+                                    <div>
+                                        <?php if ($p['stock'] <= 0): ?>
+                                            <span style="color: var(--danger); font-size: 0.8rem;">Out of stock</span>
+                                        <?php elseif ($maxQty <= 0): ?>
+                                            <span style="color: var(--warning-dark); font-size: 0.8rem;">Max in cart</span>
+                                        <?php endif; ?>
+                                    </div>
+                                </div>
+                            </div>
+                        <?php endforeach; ?>
+                    </div>
+                <?php endif; ?>
             </div>
         </div>
 
-        <div class="card">
-            <div class="card-header">
-                <i class="bi bi-cart-check"></i> Shopping Cart
+        <!-- Shopping Cart -->
+        <div class="card" style="display: flex; flex-direction: column;">
+            <div class="card-header" style="display: flex; justify-content: space-between; align-items: center;">
+                <div>
+                    <i class="bi bi-cart-check"></i> Shopping Cart
+                </div>
+                <?php if (!empty($_SESSION['cart'])): ?>
+                    <a href="index.php?page=sales&clear_cart=1" class="btn btn-sm btn-outline-danger" onclick="return confirm('Clear all items from cart?')">
+                        <i class="bi bi-trash"></i> Clear
+                    </a>
+                <?php endif; ?>
             </div>
-            <div class="card-body">
+            <div class="card-body" style="flex: 1; overflow-y: auto; padding: 0;">
                 <?php
                 $cartTotal = 0;
                 foreach ($_SESSION['cart'] as $item):
@@ -233,29 +360,57 @@ $recentSales = $conn->query('
                 <?php if (empty($_SESSION['cart'])): ?>
                     <div class="text-center text-muted" style="padding: var(--spacing-xl);">
                         <i class="bi bi-cart-x" style="font-size: var(--font-size-3xl); display: block; margin-bottom: var(--spacing-md); opacity: 0.5;"></i>
-                        <p>Your cart is empty. Add products to get started.</p>
+                        <p>Your cart is empty. Select products to add them.</p>
                     </div>
                 <?php else: ?>
-                    <div class="table-container" style="margin-bottom: var(--spacing-lg);">
-                        <table class="table table-hover align-middle">
-                            <thead>
+                    <!-- Cart Items Table -->
+                    <div style="overflow-y: auto; max-height: 400px;">
+                        <table class="table table-hover align-middle" style="margin: 0;">
+                            <thead style="position: sticky; top: 0; background: var(--bg-primary); z-index: 1;">
                                 <tr>
                                     <th>Item</th>
-                                    <th>Qty</th>
                                     <th>Price</th>
+                                    <th>Qty</th>
                                     <th>Total</th>
                                     <th class="text-end">Action</th>
                                 </tr>
                             </thead>
                             <tbody>
-                                <?php foreach ($_SESSION['cart'] as $item): $line = $item['price'] * $item['quantity']; ?>
+                                <?php foreach ($_SESSION['cart'] as $item): 
+                                    $line = $item['price'] * $item['quantity'];
+                                    // Find max quantity based on stock
+                                    $maxQty = 0;
+                                    foreach ($products as $p) {
+                                        if ((int)$p['product_id'] === $item['product_id']) {
+                                            $maxQty = $p['stock'];
+                                            break;
+                                        }
+                                    }
+                                ?>
                                     <tr>
-                                        <td><strong><?php echo sanitize($item['product_name']); ?></strong></td>
-                                        <td><?php echo $item['quantity']; ?></td>
+                                        <td>
+                                            <div>
+                                                <strong><?php echo sanitize($item['product_name']); ?></strong>
+                                            </div>
+                                        </td>
                                         <td>$<?php echo number_format($item['price'], 2); ?></td>
+                                        <td style="width: 120px;">
+                                            <form method="post" style="display: flex; gap: 5px;" onsubmit="return validateQuantity(this, <?php echo $maxQty; ?>)">
+                                                <input type="hidden" name="update_cart" value="1">
+                                                <input type="hidden" name="product_id" value="<?php echo $item['product_id']; ?>">
+                                                <input class="form-control form-control-sm" 
+                                                       type="number" 
+                                                       name="quantity" 
+                                                       value="<?php echo $item['quantity']; ?>" 
+                                                       min="1" 
+                                                       max="<?php echo $maxQty; ?>"
+                                                       style="width: 70px;"
+                                                       onchange="this.form.submit()">
+                                            </form>
+                                        </td>
                                         <td><strong>$<?php echo number_format($line, 2); ?></strong></td>
                                         <td class="text-end">
-                                            <a class="btn btn-sm btn-outline-danger" href="index.php?page=sales&remove=<?php echo $item['product_id']; ?>">
+                                            <a class="btn btn-sm btn-outline-danger" href="index.php?page=sales&remove=<?php echo $item['product_id']; ?>" onclick="return confirm('Remove this item?')">
                                                 <i class="bi bi-trash"></i>
                                             </a>
                                         </td>
@@ -265,43 +420,45 @@ $recentSales = $conn->query('
                         </table>
                     </div>
 
-                    <div style="padding: var(--spacing-lg); background: var(--bg-secondary); border-radius: var(--radius-md); margin-bottom: var(--spacing-lg);">
-                        <div style="display: flex; justify-content: space-between; align-items: center;">
+                    <!-- Cart Summary -->
+                    <div style="padding: var(--spacing-lg); background: var(--bg-secondary); border-top: 1px solid var(--border-color);">
+                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--spacing-md);">
                             <span style="font-size: var(--font-size-lg); font-weight: 600;">Total Amount:</span>
                             <span style="font-size: var(--font-size-2xl); font-weight: 700; color: var(--primary-600);">$<?php echo number_format($cartTotal, 2); ?></span>
                         </div>
+                        
+                        <form method="post">
+                            <input type="hidden" name="checkout" value="1">
+
+                            <!-- Customer Input Section -->
+                            <div class="form-group" style="margin-bottom: var(--spacing-md);">
+                                <label class="form-label">Customer Name (Optional)</label>
+                                <input class="form-control" type="text" name="customer_name" placeholder="Enter new customer name" value="">
+                                <small class="text-muted">Enter new customer name or select from dropdown below</small>
+                            </div>
+
+                            <div class="form-group" style="margin-bottom: var(--spacing-md);">
+                                <label class="form-label">Or Select Existing Customer</label>
+                                <select class="form-select" name="customer_id">
+                                    <option value="">Select existing customer (optional)</option>
+                                    <?php foreach ($customers as $c): ?>
+                                        <option value="<?php echo $c['customer_id']; ?>"><?php echo sanitize($c['customer_name']); ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                                <small class="text-muted">Leave both empty for walk-in customer</small>
+                            </div>
+
+                            <button class="btn btn-success w-100" type="submit">
+                                <i class="bi bi-check-circle"></i> Complete Checkout ($<?php echo number_format($cartTotal, 2); ?>)
+                            </button>
+                        </form>
                     </div>
-
-                    <form method="post">
-                        <input type="hidden" name="checkout" value="1">
-
-                        <!-- Customer Input Section -->
-                        <div class="form-group">
-                            <label class="form-label">Customer Name (Optional)</label>
-                            <input class="form-control" type="text" name="customer_name" placeholder="Enter new customer name" value="">
-                            <small class="text-muted">Enter new customer name or select from dropdown below</small>
-                        </div>
-
-                        <div class="form-group" style="margin-top: var(--spacing-md);">
-                            <label class="form-label">Or Select Existing Customer</label>
-                            <select class="form-select" name="customer_id">
-                                <option value="">Select existing customer (optional)</option>
-                                <?php foreach ($customers as $c): ?>
-                                    <option value="<?php echo $c['customer_id']; ?>"><?php echo sanitize($c['customer_name']); ?></option>
-                                <?php endforeach; ?>
-                            </select>
-                            <small class="text-muted">Leave both empty for walk-in customer</small>
-                        </div>
-
-                        <button class="btn btn-success w-100" type="submit" style="margin-top: var(--spacing-md);">
-                            <i class="bi bi-check-circle"></i> Complete Checkout
-                        </button>
-                    </form>
                 <?php endif; ?>
             </div>
         </div>
     </div>
 
+    <!-- Recent Sales -->
     <div class="card">
         <div class="card-header">
             <i class="bi bi-receipt"></i> Recent Sales
@@ -345,7 +502,6 @@ $recentSales = $conn->query('
 </main>
 
 <!-- Sale Details Modal -->
-<!-- Sale Details Modal -->
 <div id="saleModal" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 9999; align-items: center; justify-content: center; padding: 20px;">
     <div style="background: white; border-radius: 12px; max-width: 800px; width: 100%; max-height: 90vh; overflow-y: auto; box-shadow: 0 10px 40px rgba(0,0,0,0.3);">
         <!-- Modal Header -->
@@ -370,10 +526,6 @@ $recentSales = $conn->query('
             <div id="modalContent" style="display: none;">
                 <!-- Customer Info -->
                 <div style="background: #f8f9fa; border-radius: 8px; padding: 20px; margin-bottom: 25px; border: 1px solid #e9ecef;">
-                    <div style="display: flex; align-items: center; margin-bottom: 5px;">
-
-
-                    </div>  
                     <div>
                         <div style="font-size: 0.9rem; color: #666; margin-bottom: 4px;">Customer Name</div>
                         <div style="display: flex; align-items: center; font-size: 1rem;">
@@ -467,9 +619,181 @@ $recentSales = $conn->query('
 #saleModal > div::-webkit-scrollbar-thumb:hover {
     background: #3a3f9c;
 }
+
+/* Product card hover effect */
+.product-card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+    border-color: var(--primary-400);
+}
+
+.product-card.selected {
+    background: var(--primary-50) !important;
+    border-color: var(--primary-500) !important;
+    box-shadow: 0 0 0 2px var(--primary-200);
+}
+
+/* Badge styles */
+.badge {
+    display: inline-block;
+    padding: 0.25em 0.6em;
+    font-size: 75%;
+    font-weight: 700;
+    line-height: 1;
+    text-align: center;
+    white-space: nowrap;
+    vertical-align: baseline;
+    border-radius: 10rem;
+}
+
+/* Form validation */
+.form-control:invalid {
+    border-color: var(--danger);
+}
+
+/* Table improvements */
+.table-container {
+    overflow-x: auto;
+}
+
+.table th {
+    font-weight: 600;
+    background: var(--bg-secondary);
+}
+
+/* Responsive adjustments */
+@media (max-width: 768px) {
+    .product-card {
+        grid-column: span 1;
+    }
+}
 </style>
 
 <script>
+// Product selection
+let selectedProduct = null;
+
+function selectProduct(element) {
+    // Remove selection from all products
+    document.querySelectorAll('.product-card').forEach(card => {
+        card.classList.remove('selected');
+    });
+    
+    // Add selection to clicked product
+    element.classList.add('selected');
+    
+    // Get product data
+    const productId = element.getAttribute('data-product-id');
+    const productName = element.getAttribute('data-product-name');
+    const price = element.getAttribute('data-price');
+    const stock = element.getAttribute('data-stock');
+    const maxQty = element.getAttribute('data-max-qty');
+    
+    // Store selected product
+    selectedProduct = {
+        id: productId,
+        name: productName,
+        price: price,
+        stock: stock,
+        maxQty: maxQty
+    };
+    
+    // Update form
+    document.getElementById('selected_product_id').value = productId;
+    document.getElementById('selectedProductName').innerHTML = 
+        `<strong>${productName}</strong> <span style="color: var(--text-muted); font-size: 0.9em;">(Stock: ${stock})</span>`;
+    
+    // Update quantity input
+    const qtyInput = document.getElementById('product_quantity');
+    qtyInput.max = maxQty;
+    qtyInput.value = 1;
+    
+    // Enable add button
+    document.getElementById('addToCartBtn').disabled = false;
+    
+    // Show/hide warning based on stock
+    const warningDiv = document.getElementById('stockWarning');
+    if (parseInt(stock) <= 0) {
+        if (!warningDiv) {
+            const warning = document.createElement('div');
+            warning.id = 'stockWarning';
+            warning.style.color = 'var(--danger)';
+            warning.style.fontSize = '0.85rem';
+            warning.style.marginTop = '5px';
+            warning.innerHTML = '<i class="bi bi-exclamation-triangle"></i> Out of stock';
+            document.getElementById('selectedProductName').parentNode.appendChild(warning);
+        }
+        document.getElementById('addToCartBtn').disabled = true;
+    } else if (parseInt(maxQty) <= 0) {
+        if (!warningDiv) {
+            const warning = document.createElement('div');
+            warning.id = 'stockWarning';
+            warning.style.color = 'var(--warning-dark)';
+            warning.style.fontSize = '0.85rem';
+            warning.style.marginTop = '5px';
+            warning.innerHTML = '<i class="bi bi-exclamation-triangle"></i> Maximum quantity already in cart';
+            document.getElementById('selectedProductName').parentNode.appendChild(warning);
+        }
+        document.getElementById('addToCartBtn').disabled = true;
+    } else {
+        // Remove warning if exists
+        if (warningDiv) {
+            warningDiv.remove();
+        }
+    }
+}
+
+// Validate quantity before form submission
+function validateQuantity(form, maxStock) {
+    const qtyInput = form.querySelector('input[name="quantity"]');
+    const qty = parseInt(qtyInput.value);
+    
+    if (qty < 1) {
+        alert('Quantity must be at least 1');
+        return false;
+    }
+    
+    if (qty > maxStock) {
+        alert(`Maximum quantity is ${maxStock}`);
+        qtyInput.value = maxStock;
+        return false;
+    }
+    
+    return true;
+}
+
+// Form submission validation
+document.getElementById('addToCartForm').addEventListener('submit', function(e) {
+    if (!selectedProduct) {
+        e.preventDefault();
+        alert('Please select a product first');
+        return;
+    }
+    
+    const qtyInput = document.getElementById('product_quantity');
+    const qty = parseInt(qtyInput.value);
+    const maxQty = parseInt(selectedProduct.maxQty);
+    
+    if (qty < 1) {
+        e.preventDefault();
+        alert('Quantity must be at least 1');
+        qtyInput.focus();
+        return;
+    }
+    
+    if (qty > maxQty) {
+        e.preventDefault();
+        alert(`Maximum quantity available is ${maxQty}`);
+        qtyInput.focus();
+        return;
+    }
+    
+    // Show loading state
+    const btn = document.getElementById('addToCartBtn');
+    btn.innerHTML = '<i class="bi bi-hourglass"></i> Adding...';
+    btn.disabled = true;
+});
+
 // Simple modal functions
 function showModal() {
     document.getElementById('saleModal').style.display = 'flex';
@@ -485,7 +809,6 @@ function closeModal() {
 function resetModal() {
     document.getElementById('modalContent').style.display = 'none';
     document.getElementById('modalLoading').style.display = 'block';
-
 }
 
 document.addEventListener('DOMContentLoaded', function() {
@@ -626,6 +949,7 @@ function loadSaleDetails(saleId) {
             `;
         });
 }
+
 function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;
