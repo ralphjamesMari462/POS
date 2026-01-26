@@ -12,7 +12,7 @@ $resRevenue = $conn->query("SELECT SUM(total_amount) AS revenue FROM sales");
 $totalRevenue = $resRevenue ? (float)$resRevenue->fetch_assoc()['revenue'] : 0;
 
 
-$startDate = $_GET['start_date'] ?? date('Y-m-d', strtotime('-6 days'));
+$startDate = $_GET['start_date'] ?? date('Y-m-d', strtotime('-365 days'));
 $endDate   = $_GET['end_date'] ?? date('Y-m-d');
 
 // Ensure end date is not before start date

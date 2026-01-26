@@ -113,10 +113,7 @@ $products = $conn->query('
                     <label class="form-label">Price</label>
                     <input class="form-control" type="number" step="0.01" min="0" name="price" required value="<?php echo $editItem['price'] ?? '0'; ?>" placeholder="0.00">
                 </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                    <label class="form-label">Stock</label>
-                    <input class="form-control" type="number" min="0" name="stock" required value="<?php echo $editItem['stock'] ?? '0'; ?>" placeholder="0">
-                </div>
+                
 
                 <div class="form-group" style="display: flex; gap: var(--spacing-md); align-items: flex-end; margin-bottom: 0;">
                     <button class="btn btn-primary" type="submit">
@@ -140,7 +137,7 @@ $products = $conn->query('
                 <table class="table table-hover align-middle">
                     <thead>
                         <tr>
-                            <th>ID</th>
+                       
                             <th>Name</th>
                             <th>Category</th>
                             <th>Price</th>
@@ -160,7 +157,7 @@ $products = $conn->query('
                         <?php else: ?>
                             <?php foreach ($products as $p): ?>
                                 <tr>
-                                    <td><?php echo $p['product_id']; ?></td>
+                                 
                                     <td><strong><?php echo sanitize($p['product_name']); ?></strong></td>
                                     <td><?php echo sanitize($p['category_name']); ?></td>
                                     <td><strong>$<?php echo number_format($p['price'], 2); ?></strong></td>
