@@ -40,15 +40,24 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'sale_details' && isset($_GET['sal
     exit;
 }
 
-// Data for selects
-$products = $conn->query('SELECT product_id, product_name, price, stock FROM products ORDER BY product_name')->fetch_all(MYSQLI_ASSOC);
-$customers = $conn->query('SELECT customer_id, customer_name FROM customers ORDER BY customer_name')->fetch_all(MYSQLI_ASSOC);
+// ============================================
+// MODIFIED: Only show products that are in sales inventory (have stock)
+// ============================================
+$products = $conn->query("
+    SELECT product_id, product_name, price, stock
+    FROM products
+    WHERE status = 'active' AND stock > 0
+    ORDER BY product_name
+")->fetch_all(MYSQLI_ASSOC);
+
+// Only fetch customers who are NOT archived
+$customers = $conn->query("SELECT customer_id, customer_name FROM customers WHERE status = 'active' ORDER BY customer_name")->fetch_all(MYSQLI_ASSOC);
 
 // Add to cart
 if (is_post() && isset($_POST['add_to_cart'])) {
     $productId = (int)($_POST['product_id'] ?? 0);
     $qty = (int)($_POST['quantity'] ?? 0);
-    
+
     if ($productId === 0 || $qty <= 0) {
         flash('error', 'Select a product and quantity.');
     } else {
@@ -60,7 +69,7 @@ if (is_post() && isset($_POST['add_to_cart'])) {
                     header('Location: index.php?page=sales');
                     exit;
                 }
-                
+
                 // Check if product already in cart
                 if (isset($_SESSION['cart'][$productId])) {
                     // Update quantity if already exists
@@ -102,7 +111,7 @@ if (isset($_GET['remove'])) {
 if (is_post() && isset($_POST['update_cart'])) {
     $productId = (int)($_POST['product_id'] ?? 0);
     $qty = (int)($_POST['quantity'] ?? 0);
-    
+
     if ($productId === 0) {
         flash('error', 'Invalid product.');
     } elseif ($qty <= 0) {
@@ -136,7 +145,9 @@ if (isset($_GET['clear_cart'])) {
     exit;
 }
 
-// Checkout
+// ============================================
+// MODIFIED: Checkout with stock movement tracking
+// ============================================
 if (is_post() && isset($_POST['checkout'])) {
     if (empty($_SESSION['cart'])) {
         flash('error', 'Cart is empty.');
@@ -193,37 +204,63 @@ if (is_post() && isset($_POST['checkout'])) {
         $total += $item['price'] * $item['quantity'];
     }
 
-    // Create sale
-    $stmt = $conn->prepare('INSERT INTO sales (user_id, customer_id, total_amount) VALUES (?,?,?)');
-    $stmt->bind_param('iid', $userId, $customerId, $total);
-    $stmt->execute();
-    $saleId = $stmt->insert_id;
+    // Begin transaction
+    $conn->begin_transaction();
 
-    // Details + stock update + inventory transaction out
-    $detailStmt = $conn->prepare('INSERT INTO sale_details (sale_id, product_name, quantity, price, product_id) VALUES (?,?,?,?,?)');
-    foreach ($_SESSION['cart'] as $item) {
-        $pid = (int)$item['product_id'];
-        $qty = (int)$item['quantity'];
-        $price = (float)$item['price'];
-        $productName = $item['product_name'];
+    try {
+        // Create sale
+        $stmt = $conn->prepare('INSERT INTO sales (user_id, customer_id, total_amount) VALUES (?,?,?)');
+        $stmt->bind_param('iid', $userId, $customerId, $total);
+        $stmt->execute();
+        $saleId = $stmt->insert_id;
 
-        // Insert into sale_details with product_name
-        $detailStmt->bind_param('isidd', $saleId, $productName, $qty, $price, $pid);
-        $detailStmt->execute();
+        // Details + stock update + inventory transaction out
+        $detailStmt = $conn->prepare('INSERT INTO sale_details (sale_id, product_name, quantity, price, product_id) VALUES (?,?,?,?,?)');
 
-        // Update stock
-        $conn->query("UPDATE products SET stock = stock - {$qty} WHERE product_id = {$pid}");
+        foreach ($_SESSION['cart'] as $item) {
+            $pid = (int)$item['product_id'];
+            $qty = (int)$item['quantity'];
+            $price = (float)$item['price'];
+            $productName = $item['product_name'];
 
-        // Record inventory transaction
-        $conn->query("INSERT INTO inventory_transactions (product_id, quantity, transaction_type) VALUES ({$pid}, {$qty}, 'out')");
+            // Insert into sale_details with product_name
+            $detailStmt->bind_param('isidd', $saleId, $productName, $qty, $price, $pid);
+            $detailStmt->execute();
+
+            // Update stock
+            $conn->query("UPDATE products SET stock = stock - {$qty} WHERE product_id = {$pid}");
+
+            // ============================================
+            // NEW: Record stock movement (Inventory → Customer)
+            // ============================================
+            $movementStmt = $conn->prepare("
+                INSERT INTO stock_movements
+                (product_id, from_location, to_location, quantity, reference_type, reference_id, performed_by, remarks)
+                VALUES (?, 'inventory', 'customer', ?, 'sale', ?, ?, 'Sale completed')
+            ");
+            $movementStmt->bind_param('iiii', $pid, $qty, $saleId, $userId);
+            $movementStmt->execute();
+
+            // Record inventory transaction (keep for backward compatibility)
+            $conn->query("INSERT INTO inventory_transactions (product_id, quantity, transaction_type) VALUES ({$pid}, {$qty}, 'out')");
+        }
+
+        $conn->commit();
+        $_SESSION['cart'] = [];
+        flash('success', 'Sale completed. Sale ID: ' . $saleId);
+
+    } catch (Exception $e) {
+        $conn->rollback();
+        flash('error', 'Checkout failed: ' . $e->getMessage());
     }
 
-    $_SESSION['cart'] = [];
-    flash('success', 'Sale completed. Sale ID: ' . $saleId);
     header('Location: index.php?page=sales');
     exit;
 }
 
+// ============================================
+// MODIFIED: Get recent sales with warehouse info
+// ============================================
 $recentSales = $conn->query('
     SELECT s.sale_id, s.total_amount, s.sale_date,
            c.customer_name, u.username
@@ -233,12 +270,34 @@ $recentSales = $conn->query('
     ORDER BY s.sale_id DESC
     LIMIT 10
 ')->fetch_all(MYSQLI_ASSOC);
+
+// ============================================
+// NEW: Get warehouse stock summary for info
+// ============================================
+$warehouseSummary = $conn->query("
+    SELECT COUNT(DISTINCT product_id) as product_count, SUM(quantity) as total_quantity
+    FROM warehouse_stock
+    WHERE quantity > 0
+")->fetch_assoc();
 ?>
+
 <main>
     <div class="page-header">
         <h1 class="page-title">Sales</h1>
         <p class="page-subtitle">Process sales and manage transactions</p>
     </div>
+
+    <!-- ============================================ -->
+    <!-- NEW: Warehouse Stock Info Banner             -->
+    <!-- ============================================ -->
+    <?php if ($warehouseSummary['total_quantity'] > 0): ?>
+    <div class="alert alert-info mb-4">
+        <i class="bi bi-house-door"></i>
+        <strong>Warehouse Stock Available:</strong>
+        <?= $warehouseSummary['product_count'] ?> products with <?= $warehouseSummary['total_quantity'] ?> units waiting in warehouse.
+        <a href="index.php?page=stock_transfer" class="alert-link">Transfer to inventory →</a>
+    </div>
+    <?php endif; ?>
 
     <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: var(--spacing-lg); margin-bottom: var(--spacing-xl);">
         <!-- Product Selection Grid -->
@@ -251,11 +310,34 @@ $recentSales = $conn->query('
                     <?php echo count($products); ?> products available
                 </div>
             </div>
-            <div class="card-body" style="flex: 1; overflow-y: auto; padding: var(--spacing-md);">
+           <div class="card-body" style="flex: 1; overflow-y: auto; padding: var(--spacing-md);">
+
+    <div style="margin-bottom: var(--spacing-md);">
+        <div style="position: relative; display: flex; align-items: center;">
+            <i class="bi bi-search" style="position: absolute; left: 12px; color: var(--text-muted); z-index: 1;"></i>
+
+            <input type="text"
+                   id="productSearch"
+                   class="form-control"
+                   placeholder="Search available products..."
+                   style="padding-left: 40px; padding-right: 40px; border-radius: var(--radius-md);"
+                   onkeyup="filterProducts()">
+
+            <button type="button"
+                    id="clearSearch"
+                    onclick="clearProductSearch()"
+                    style="position: absolute; right: 10px; background: none; border: none; color: var(--text-muted); cursor: pointer; display: none; padding: 5px;">
+                <i class="bi bi-x-circle-fill"></i>
+            </button>
+        </div>
+    </div>
+
+
                 <?php if (empty($products)): ?>
                     <div class="text-center text-muted" style="padding: var(--spacing-xl);">
                         <i class="bi bi-box-seam" style="font-size: var(--font-size-3xl); display: block; margin-bottom: var(--spacing-md); opacity: 0.5;"></i>
-                        <p>No products available. Add products first.</p>
+                        <p>No products available in sales inventory.</p>
+                        <p><small class="text-muted">Check warehouse stock and transfer items to inventory.</small></p>
                     </div>
                 <?php else: ?>
                     <!-- Quantity Input Form (Fixed at top) -->
@@ -264,7 +346,7 @@ $recentSales = $conn->query('
                             <form method="post" id="addToCartForm">
                                 <input type="hidden" name="add_to_cart" value="1">
                                 <input type="hidden" name="product_id" id="selected_product_id" value="">
-                                
+
                                 <div style="display: flex; gap: var(--spacing-md); align-items: flex-end;">
                                     <div style="flex: 1;">
                                         <label class="form-label">Selected Product</label>
@@ -285,15 +367,15 @@ $recentSales = $conn->query('
                             </form>
                         </div>
                     </div>
-                    
+
                     <!-- Products Grid -->
                     <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--spacing-md);">
-                        <?php foreach ($products as $p): 
+                        <?php foreach ($products as $p):
                             $inCart = isset($_SESSION['cart'][$p['product_id']]);
                             $cartQty = $inCart ? $_SESSION['cart'][$p['product_id']]['quantity'] : 0;
                             $maxQty = $p['stock'] - $cartQty;
                         ?>
-                            <div class="product-card" 
+                            <div class="product-card"
                                  data-product-id="<?php echo $p['product_id']; ?>"
                                  data-product-name="<?php echo sanitize($p['product_name']); ?>"
                                  data-price="<?php echo $p['price']; ?>"
@@ -316,16 +398,19 @@ $recentSales = $conn->query('
                                         </span>
                                     <?php endif; ?>
                                 </div>
-                                
+
                                 <div style="display: flex; justify-content: space-between; align-items: center; margin-top: var(--spacing-sm);">
                                     <div style="font-weight: 700; color: var(--primary-600); font-size: 1.1rem;">
                                         $<?php echo number_format($p['price'], 2); ?>
                                     </div>
                                     <div>
+                                        <?php if ($p['stock'] <= 30): ?>
+                                            <span style="color: var(--danger); font-size: 0.8rem;">Low Stock</span>
                                         <?php if ($p['stock'] <= 0): ?>
                                             <span style="color: var(--danger); font-size: 0.8rem;">Out of stock</span>
                                         <?php elseif ($maxQty <= 0): ?>
                                             <span style="color: var(--warning-dark); font-size: 0.8rem;">Max in cart</span>
+                                        <?php endif; ?>
                                         <?php endif; ?>
                                     </div>
                                 </div>
@@ -376,7 +461,7 @@ $recentSales = $conn->query('
                                 </tr>
                             </thead>
                             <tbody>
-                                <?php foreach ($_SESSION['cart'] as $item): 
+                                <?php foreach ($_SESSION['cart'] as $item):
                                     $line = $item['price'] * $item['quantity'];
                                     // Find max quantity based on stock
                                     $maxQty = 0;
@@ -398,11 +483,11 @@ $recentSales = $conn->query('
                                             <form method="post" style="display: flex; gap: 5px;" onsubmit="return validateQuantity(this, <?php echo $maxQty; ?>)">
                                                 <input type="hidden" name="update_cart" value="1">
                                                 <input type="hidden" name="product_id" value="<?php echo $item['product_id']; ?>">
-                                                <input class="form-control form-control-sm" 
-                                                       type="number" 
-                                                       name="quantity" 
-                                                       value="<?php echo $item['quantity']; ?>" 
-                                                       min="1" 
+                                                <input class="form-control form-control-sm"
+                                                       type="number"
+                                                       name="quantity"
+                                                       value="<?php echo $item['quantity']; ?>"
+                                                       min="1"
                                                        max="<?php echo $maxQty; ?>"
                                                        style="width: 70px;"
                                                        onchange="this.form.submit()">
@@ -426,7 +511,7 @@ $recentSales = $conn->query('
                             <span style="font-size: var(--font-size-lg); font-weight: 600;">Total Amount:</span>
                             <span style="font-size: var(--font-size-2xl); font-weight: 700; color: var(--primary-600);">$<?php echo number_format($cartTotal, 2); ?></span>
                         </div>
-                        
+
                         <form method="post">
                             <input type="hidden" name="checkout" value="1">
 
@@ -473,12 +558,13 @@ $recentSales = $conn->query('
                             <th>Customer</th>
                             <th>User</th>
                             <th>Date</th>
+                            <th>Stock Movement</th>
                         </tr>
                     </thead>
                     <tbody>
                         <?php if (empty($recentSales)): ?>
                             <tr>
-                                <td colspan="5" class="text-center text-muted" style="padding: var(--spacing-2xl);">
+                                <td colspan="6" class="text-center text-muted" style="padding: var(--spacing-2xl);">
                                     <i class="bi bi-inbox" style="font-size: var(--font-size-3xl); display: block; margin-bottom: var(--spacing-md); opacity: 0.5;"></i>
                                     No sales recorded yet.
                                 </td>
@@ -491,6 +577,11 @@ $recentSales = $conn->query('
                                     <td><?php echo sanitize($s['customer_name'] ?? 'Walk-in'); ?></td>
                                     <td><?php echo sanitize($s['username']); ?></td>
                                     <td><?php echo date('M d, Y H:i', strtotime($s['sale_date'])); ?></td>
+                                    <td>
+                                        <span class="badge bg-info">
+                                            <i class="bi bi-arrow-right"></i> Inventory → Customer
+                                        </span>
+                                    </td>
                                 </tr>
                             <?php endforeach; ?>
                         <?php endif; ?>
@@ -569,6 +660,21 @@ $recentSales = $conn->query('
                         </table>
                     </div>
                 </div>
+
+                <!-- ============================================ -->
+                <!-- NEW: Stock Movement Info in Modal            -->
+                <!-- ============================================ -->
+                <div style="margin-top: 20px; padding: 15px; background: #f0f7ff; border-radius: 8px; border-left: 4px solid #4e54c8;">
+                    <h5 style="margin: 0 0 10px 0; color: #333;">
+                        <i class="bi bi-arrow-left-right"></i> Stock Movement
+                    </h5>
+                    <p style="margin: 0; color: #666; font-size: 0.95rem;">
+                        <span class="badge bg-primary">Inventory</span>
+                        <i class="bi bi-arrow-right"></i>
+                        <span class="badge bg-success">Customer</span>
+                    </p>
+                    <p class="text-muted small mt-2 mb-0">Items were deducted from sales inventory.</p>
+                </div>
             </div>
         </div>
     </div>
@@ -646,313 +752,205 @@ $recentSales = $conn->query('
     border-radius: 10rem;
 }
 
-/* Form validation */
-.form-control:invalid {
-    border-color: var(--danger);
-}
-
-/* Table improvements */
-.table-container {
-    overflow-x: auto;
-}
-
-.table th {
-    font-weight: 600;
-    background: var(--bg-secondary);
-}
-
-/* Responsive adjustments */
-@media (max-width: 768px) {
-    .product-card {
-        grid-column: span 1;
-    }
-}
 </style>
 
-<script>
-// Product selection
-let selectedProduct = null;
 
-function selectProduct(element) {
-    // Remove selection from all products
-    document.querySelectorAll('.product-card').forEach(card => {
-        card.classList.remove('selected');
+<script>
+
+// ===============================
+// PRODUCT SELECTION
+// ===============================
+function selectProduct(card){
+
+    document.querySelectorAll('.product-card').forEach(c=>{
+        c.classList.remove('selected');
     });
-    
-    // Add selection to clicked product
-    element.classList.add('selected');
-    
-    // Get product data
-    const productId = element.getAttribute('data-product-id');
-    const productName = element.getAttribute('data-product-name');
-    const price = element.getAttribute('data-price');
-    const stock = element.getAttribute('data-stock');
-    const maxQty = element.getAttribute('data-max-qty');
-    
-    // Store selected product
-    selectedProduct = {
-        id: productId,
-        name: productName,
-        price: price,
-        stock: stock,
-        maxQty: maxQty
-    };
-    
-    // Update form
-    document.getElementById('selected_product_id').value = productId;
-    document.getElementById('selectedProductName').innerHTML = 
-        `<strong>${productName}</strong> <span style="color: var(--text-muted); font-size: 0.9em;">(Stock: ${stock})</span>`;
-    
-    // Update quantity input
-    const qtyInput = document.getElementById('product_quantity');
+
+    card.classList.add('selected');
+
+    const productId = card.dataset.productId;
+    const productName = card.dataset.productName;
+    const maxQty = parseInt(card.dataset.maxQty);
+    const stock = parseInt(card.dataset.stock);
+
+    document.getElementById("selected_product_id").value = productId;
+
+    document.getElementById("selectedProductName").innerHTML =
+        "<strong>"+productName+"</strong>";
+
+    const qtyInput = document.getElementById("product_quantity");
     qtyInput.max = maxQty;
     qtyInput.value = 1;
-    
-    // Enable add button
-    document.getElementById('addToCartBtn').disabled = false;
-    
-    // Show/hide warning based on stock
-    const warningDiv = document.getElementById('stockWarning');
-    if (parseInt(stock) <= 0) {
-        if (!warningDiv) {
-            const warning = document.createElement('div');
-            warning.id = 'stockWarning';
-            warning.style.color = 'var(--danger)';
-            warning.style.fontSize = '0.85rem';
-            warning.style.marginTop = '5px';
-            warning.innerHTML = '<i class="bi bi-exclamation-triangle"></i> Out of stock';
-            document.getElementById('selectedProductName').parentNode.appendChild(warning);
-        }
-        document.getElementById('addToCartBtn').disabled = true;
-    } else if (parseInt(maxQty) <= 0) {
-        if (!warningDiv) {
-            const warning = document.createElement('div');
-            warning.id = 'stockWarning';
-            warning.style.color = 'var(--warning-dark)';
-            warning.style.fontSize = '0.85rem';
-            warning.style.marginTop = '5px';
-            warning.innerHTML = '<i class="bi bi-exclamation-triangle"></i> Maximum quantity already in cart';
-            document.getElementById('selectedProductName').parentNode.appendChild(warning);
-        }
-        document.getElementById('addToCartBtn').disabled = true;
-    } else {
-        // Remove warning if exists
-        if (warningDiv) {
-            warningDiv.remove();
-        }
+
+    const addBtn = document.getElementById("addToCartBtn");
+
+    if(stock <= 0 || maxQty <= 0){
+        addBtn.disabled = true;
+    }else{
+        addBtn.disabled = false;
     }
+
+    qtyInput.focus();
 }
 
-// Validate quantity before form submission
-function validateQuantity(form, maxStock) {
-    const qtyInput = form.querySelector('input[name="quantity"]');
+
+// ===============================
+// PRODUCT SEARCH
+// ===============================
+function filterProducts(){
+
+    const input = document.getElementById("productSearch");
+    const filter = input.value.toLowerCase();
+
+    const cards = document.querySelectorAll(".product-card");
+
+    const clearBtn = document.getElementById("clearSearch");
+    clearBtn.style.display = input.value ? "block" : "none";
+
+    cards.forEach(card=>{
+
+        const name = card.dataset.productName.toLowerCase();
+
+        if(name.includes(filter)){
+            card.style.display = "";
+        }else{
+            card.style.display = "none";
+        }
+
+    });
+
+}
+
+function clearProductSearch(){
+
+    const input = document.getElementById("productSearch");
+    input.value = "";
+
+    filterProducts();
+    input.focus();
+
+}
+
+
+// ===============================
+// CART QUANTITY VALIDATION
+// ===============================
+function validateQuantity(form,maxStock){
+
+    const qtyInput = form.querySelector("input[name='quantity']");
     const qty = parseInt(qtyInput.value);
-    
-    if (qty < 1) {
-        alert('Quantity must be at least 1');
-        return false;
-    }
-    
-    if (qty > maxStock) {
-        alert(`Maximum quantity is ${maxStock}`);
+
+    if(qty > maxStock){
+
+        alert("Quantity exceeds stock ("+maxStock+")");
         qtyInput.value = maxStock;
         return false;
+
     }
-    
+
+    if(qty <= 0){
+
+        if(!confirm("Remove this item from cart?")){
+            return false;
+        }
+
+    }
+
     return true;
 }
 
-// Form submission validation
-document.getElementById('addToCartForm').addEventListener('submit', function(e) {
-    if (!selectedProduct) {
-        e.preventDefault();
-        alert('Please select a product first');
-        return;
+
+// ===============================
+// MODAL CONTROLS
+// ===============================
+function closeModal(){
+    document.getElementById("saleModal").style.display = "none";
+}
+
+
+// ESC key closes modal
+document.addEventListener("keydown",function(e){
+
+    if(e.key === "Escape"){
+        closeModal();
     }
-    
-    const qtyInput = document.getElementById('product_quantity');
-    const qty = parseInt(qtyInput.value);
-    const maxQty = parseInt(selectedProduct.maxQty);
-    
-    if (qty < 1) {
-        e.preventDefault();
-        alert('Quantity must be at least 1');
-        qtyInput.focus();
-        return;
-    }
-    
-    if (qty > maxQty) {
-        e.preventDefault();
-        alert(`Maximum quantity available is ${maxQty}`);
-        qtyInput.focus();
-        return;
-    }
-    
-    // Show loading state
-    const btn = document.getElementById('addToCartBtn');
-    btn.innerHTML = '<i class="bi bi-hourglass"></i> Adding...';
-    btn.disabled = true;
+
 });
 
-// Simple modal functions
-function showModal() {
-    document.getElementById('saleModal').style.display = 'flex';
-    document.body.style.overflow = 'hidden';
-}
 
-function closeModal() {
-    document.getElementById('saleModal').style.display = 'none';
-    document.body.style.overflow = 'auto';
-    resetModal();
-}
+// click outside modal closes it
+document.getElementById("saleModal").addEventListener("click",function(e){
 
-function resetModal() {
-    document.getElementById('modalContent').style.display = 'none';
-    document.getElementById('modalLoading').style.display = 'block';
-}
+    if(e.target === this){
+        closeModal();
+    }
 
-document.addEventListener('DOMContentLoaded', function() {
-    // Add click event to table rows
-    document.querySelectorAll('.clickable-row').forEach(row => {
-        row.addEventListener('click', function() {
-            const saleId = this.dataset.saleId;
-            loadSaleDetails(saleId);
-        });
-
-        // Add hover effect
-        row.addEventListener('mouseenter', function() {
-            this.style.backgroundColor = 'rgba(78, 84, 200, 0.1)';
-        });
-
-        row.addEventListener('mouseleave', function() {
-            this.style.backgroundColor = '';
-        });
-    });
-
-    // Close modal when clicking outside
-    document.getElementById('saleModal').addEventListener('click', function(e) {
-        if (e.target === this) {
-            closeModal();
-        }
-    });
-
-    // Close modal with Escape key
-    document.addEventListener('keydown', function(e) {
-        if (e.key === 'Escape') {
-            closeModal();
-        }
-    });
 });
 
-function loadSaleDetails(saleId) {
-    // Show modal with loading state
-    resetModal();
-    showModal();
 
-    // Fetch sale details via AJAX
-    fetch(`index.php?page=sales&ajax=sale_details&sale_id=${saleId}`)
-        .then(response => {
-            if (!response.ok) {
-                throw new Error('Network response was not ok');
-            }
-            return response.json();
-        })
-        .then(data => {
-            // Check for error response
-            if (data.error) {
-                throw new Error(data.message || 'Failed to load sale details');
-            }
+// ===============================
+// LOAD SALE DETAILS (AJAX)
+// ===============================
+document.querySelectorAll(".clickable-row").forEach(row=>{
 
-            // Validate data structure
-            if (!data.saleInfo) {
-                throw new Error('Invalid response data: missing saleInfo');
-            }
+    row.addEventListener("click",function(){
 
-            // Ensure details is an array (can be empty)
-            if (!Array.isArray(data.details)) {
-                data.details = [];
-            }
+        const saleId = this.dataset.saleId;
 
-            // Hide loading, show content
-            document.getElementById('modalLoading').style.display = 'none';
-            document.getElementById('modalContent').style.display = 'block';
+        const modal = document.getElementById("saleModal");
+        const loading = document.getElementById("modalLoading");
+        const content = document.getElementById("modalContent");
 
-            // Update customer name ONLY in customer info section (removed header line)
-            const customerName = data.saleInfo.customer_name || 'Walk-in Customer';
-            document.getElementById('modalCustomer').textContent = customerName;
+        modal.style.display = "flex";
+        loading.style.display = "block";
+        content.style.display = "none";
 
-            // Update products table
-            let productsHTML = '';
+        fetch("index.php?page=sales&ajax=sale_details&sale_id="+saleId)
+
+        .then(res=>res.json())
+
+        .then(data=>{
+
+            const sale = data.saleInfo;
+            const items = data.details;
+
+            document.getElementById("modalCustomer").textContent =
+                sale.customer_name ?? "Walk-in";
+
+            const body = document.getElementById("modalProductsBody");
+            body.innerHTML = "";
+
             let total = 0;
-            let itemCount = 0;
 
-            if (data.details && data.details.length > 0) {
-                data.details.forEach(item => {
-                    const subtotal = parseFloat(item.quantity) * parseFloat(item.price);
-                    total += subtotal;
-                    itemCount += parseInt(item.quantity);
+            items.forEach(item=>{
 
-                    productsHTML += `
-                        <tr>
-                            <td style="padding: 16px; border-bottom: 1px solid #e0e0e0;">
-                                <div style="font-weight: 500; color: #333;">
-                                    ${escapeHtml(item.product_name || 'Unknown Product')}
-                                </div>
-                            </td>
-                            <td style="padding: 16px; text-align: center; border-bottom: 1px solid #e0e0e0;">
-                                <span style="background: #4e54c8; color: white; padding: 4px 12px; border-radius: 12px; font-size: 0.9rem;">
-                                    ${item.quantity}
-                                </span>
-                            </td>
-                            <td style="padding: 16px; text-align: right; border-bottom: 1px solid #e0e0e0; color: #333;">
-                                $${parseFloat(item.price || 0).toFixed(2)}
-                            </td>
-                            <td style="padding: 16px; text-align: right; border-bottom: 1px solid #e0e0e0; font-weight: 500; color: #333;">
-                                $${subtotal.toFixed(2)}
-                            </td>
-                        </tr>
-                    `;
-                });
-            } else {
-                productsHTML = `
+                const subtotal = item.price * item.quantity;
+                total += subtotal;
+
+                body.innerHTML += `
                     <tr>
-                        <td colspan="4" style="text-align: center; padding: 40px; color: #666;">
-                            <i class="bi bi-exclamation-circle"></i>
-                            No products found for this sale
-                        </td>
+                        <td style="padding:12px">${item.product_name}</td>
+                        <td style="padding:12px;text-align:center">${item.quantity}</td>
+                        <td style="padding:12px;text-align:right">$${parseFloat(item.price).toFixed(2)}</td>
+                        <td style="padding:12px;text-align:right">$${subtotal.toFixed(2)}</td>
                     </tr>
                 `;
-            }
 
-            document.getElementById('modalProductsBody').innerHTML = productsHTML;
-            document.getElementById('modalProductsTotal').textContent = '$' + total.toFixed(2);
-            document.getElementById('productCount').textContent = itemCount + ' item' + (itemCount !== 1 ? 's' : '');
+            });
 
-        })
-        .catch(error => {
-            console.error('Error loading sale details:', error);
+            document.getElementById("productCount").innerText =
+                items.length + " items";
 
-            // Show error message
-            document.getElementById('modalLoading').style.display = 'block';
-            document.getElementById('modalLoading').innerHTML = `
-                <div style="text-align: center; padding: 40px 0;">
-                    <div style="background: #dc3545; color: white; width: 60px; height: 60px; border-radius: 50%; display: flex; align-items: center; justify-content: center; margin: 0 auto 20px; font-size: 1.5rem;">
-                        <i class="bi bi-exclamation-triangle"></i>
-                    </div>
-                    <h4 style="color: #dc3545; margin-bottom: 10px;">Failed to load sale details</h4>
-                    <p style="color: #666; margin-bottom: 10px;">${error.message || 'Please try again or check your connection'}</p>
-                    <p style="color: #999; font-size: 0.85rem; margin-bottom: 20px;">Sale ID: ${saleId}</p>
-                    <button onclick="loadSaleDetails(${saleId})" style="background: #4e54c8; color: white; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer;">
-                        <i class="bi bi-arrow-clockwise"></i> Retry
-                    </button>
-                </div>
-            `;
+            document.getElementById("modalProductsTotal").innerText =
+                "$"+total.toFixed(2);
+
+            loading.style.display = "none";
+            content.style.display = "block";
+
         });
-}
 
-function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
-}
+    });
+
+});
+
 </script>

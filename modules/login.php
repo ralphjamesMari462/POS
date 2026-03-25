@@ -16,12 +16,15 @@ if (is_post()) {
     if ($username === '' || $password === '') {
         $error = 'Please provide username and password.';
     } else {
-        $stmt = $conn->prepare('SELECT user_id, username, password, role FROM users WHERE username = ? LIMIT 1');
+        $stmt = $conn->prepare("SELECT user_id, username, password, role, status FROM users WHERE username = ? LIMIT 1");
         $stmt->bind_param('s', $username);
         $stmt->execute();
         $result = $stmt->get_result();
         if ($row = $result->fetch_assoc()) {
             if (password_verify($password, $row['password'])) {
+                if (($row['status'] ?? 'active') !== 'active') {
+                    $error = 'Account deactivated.';
+                } else {
                 // Set session variables in the new format expected by config.php
                 $_SESSION['user_id'] = $row['user_id'];
                 $_SESSION['username'] = $row['username'];
@@ -32,9 +35,12 @@ if (is_post()) {
 
                 header('Location: index.php');
                 exit;
+                }
             }
         }
-        $error = 'Invalid credentials. Please check your username and password.';
+        if (!$error) {
+            $error = 'Invalid credentials. Please check your username and password.';
+        }
     }
 }
 ?>

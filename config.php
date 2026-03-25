@@ -7,10 +7,15 @@
 $rolePermissions = [
     'admin' => [
         'dashboard', 'categories', 'products', 'suppliers',
-        'customers', 'inventory', 'sales', 'reports', 'users'
+        'customers', 'inventory', 'stock_transfer', 'sales', 'reports', 'users',
+        'purchase_order'
     ],
     'cashier' => [
         'dashboard', 'products', 'customers', 'sales'
+    ],
+    'manager' => [
+        'dashboard', 'categories', 'products', 'suppliers',
+        'customers', 'inventory', 'sales', 'reports', 'purchase_order'
     ],
 ];
 

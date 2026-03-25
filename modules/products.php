@@ -1,183 +1,156 @@
 <?php
-// CRUD for products
-$categories = $conn->query('SELECT category_id, category_name FROM categories ORDER BY category_name')->fetch_all(MYSQLI_ASSOC);
+require_role('admin');
+$role = get_current_role();
 
-if (is_post()) {
-    $name = trim($_POST['product_name'] ?? '');
-    $categoryId = (int)($_POST['category_id'] ?? 0);
-    $price = (float)($_POST['price'] ?? 0);
-    $stock = (int)($_POST['stock'] ?? 0);
-    
-    // Validate stock - prevent negative values
-    if ($stock < 0) {
-        flash('error', 'Stock cannot be negative. Setting stock to 0.');
-        $stock = 0;
-    }
+// 1. DATA PREPARATION
+$categories_list = $conn->query("SELECT category_id, category_name FROM categories WHERE status = 'active' ORDER BY category_name")->fetch_all(MYSQLI_ASSOC);
+$viewStatus = $_GET['view'] ?? 'active';
 
-    if ($name === '' || $categoryId === 0) {
-        flash('error', 'Product name and category are required.');
-    } else {
-        $id = isset($_POST['product_id']) ? (int)$_POST['product_id'] : 0;
-        if ($id > 0) {
-            $stmt = $conn->prepare('UPDATE products SET category_id=?, product_name=?, price=?, stock=? WHERE product_id=?');
-            $stmt->bind_param('isdii', $categoryId, $name, $price, $stock, $id);
-            $stmt->execute();
-            flash('success', 'Product updated.');
+// 2. CRUD OPERATIONS
+// --- HANDLE ARCHIVING/RESTORING (GET Logic) ---
+if (isset($_GET['toggle_status'])) {
+    $pId = (int)$_GET['toggle_status'];
+
+    // Fetch current status to toggle it
+    $stmt = $conn->prepare("SELECT status FROM products WHERE product_id = ?");
+    $stmt->bind_param("i", $pId);
+    $stmt->execute();
+    $result = $stmt->get_result();
+    $current = $result->fetch_assoc();
+
+    if ($current) {
+        $newStatus = ($current['status'] === 'active') ? 'archived' : 'active';
+
+        $updateStmt = $conn->prepare("UPDATE products SET status = ? WHERE product_id = ?");
+        $updateStmt->bind_param("si", $newStatus, $pId);
+
+        if ($updateStmt->execute()) {
+            // Flash message helper (assuming this exists in your framework)
+            flash('success', "Product " . ($newStatus === 'archived' ? 'archived' : 'restored') . " successfully.");
         } else {
-            $stmt = $conn->prepare('INSERT INTO products (category_id, product_name, price, stock) VALUES (?,?,?,?)');
-            $stmt->bind_param('isdi', $categoryId, $name, $price, $stock);
-            $stmt->execute();
-            flash('success', 'Product added.');
+            flash('error', "Failed to update status.");
         }
     }
-    header('Location: index.php?page=products');
-    exit;
+
+    // Ensure we redirect back to the correct view state
+    header("Location: index.php?page=products&view=" . $viewStatus);
+    exit(); // Always exit after a header redirect
 }
 
-if (isset($_GET['delete'])) {
-    $id = (int)$_GET['delete'];
 
-    // Check if product has related inventory transactions
-    $checkStmt = $conn->prepare('SELECT COUNT(*) as count FROM inventory_transactions WHERE product_id=?');
-    $checkStmt->bind_param('i', $id);
-    $checkStmt->execute();
-    $result = $checkStmt->get_result()->fetch_assoc();
+// 3. FETCH DATA (This MUST come before array_column)
+$viewStatus = $_GET['view'] ?? 'active';
 
-    if ($result['count'] > 0) {
-        // Delete related inventory transactions first
-        $deleteTransStmt = $conn->prepare('DELETE FROM inventory_transactions WHERE product_id=?');
-        $deleteTransStmt->bind_param('i', $id);
-        $deleteTransStmt->execute();
-        $deleteTransStmt->close();
-    }
-    $checkStmt->close();
-
-    // Now delete the product
-    $stmt = $conn->prepare('DELETE FROM products WHERE product_id=?');
-    $stmt->bind_param('i', $id);
-    if ($stmt->execute()) {
-        flash('success', 'Product deleted.');
-    } else {
-        flash('error', 'Failed to delete product. Please try again.');
-    }
-    $stmt->close();
-    header('Location: index.php?page=products');
-    exit;
+if ($viewStatus === 'active') {
+    $query = "SELECT p.*, c.category_name, c.status as cat_status FROM products p
+              JOIN categories c ON c.category_id = p.category_id
+              WHERE p.status = 'active' AND c.status = 'active'
+              ORDER BY p.product_id DESC";
+} else {
+    $query = "SELECT p.*, c.category_name, c.status as cat_status FROM products p
+              JOIN categories c ON c.category_id = p.category_id
+              WHERE p.status = 'archived' OR c.status = 'archived'
+              ORDER BY p.product_id DESC";
 }
 
-$editItem = null;
-if (isset($_GET['edit'])) {
-    $id = (int)$_GET['edit'];
-    $stmt = $conn->prepare('SELECT * FROM products WHERE product_id=?');
-    $stmt->bind_param('i', $id);
-    $stmt->execute();
-    $editItem = $stmt->get_result()->fetch_assoc();
-}
+// Now we define $products
+$products = $conn->query($query)->fetch_all(MYSQLI_ASSOC);
 
-$products = $conn->query('
-    SELECT p.*, c.category_name
-    FROM products p
-    JOIN categories c ON c.category_id = p.category_id
-    ORDER BY p.product_id DESC
-')->fetch_all(MYSQLI_ASSOC);
+// 4. NOW it is safe to use array_column
+$unique_cats = array_unique(array_column($products, 'category_name'));
+sort($unique_cats);
 ?>
+
 <main>
     <div class="page-header">
         <h1 class="page-title">Products</h1>
         <p class="page-subtitle">Manage your product catalog</p>
     </div>
 
-    <div class="card mb-4">
-        <div class="card-header">
-            <i class="bi bi-plus-circle"></i> <?php echo $editItem ? 'Edit Product' : 'Add New Product'; ?>
-        </div>
-        <div class="card-body">
-            <form method="post" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: var(--spacing-lg); align-items: flex-end;">
-                <input type="hidden" name="product_id" value="<?php echo $editItem['product_id'] ?? ''; ?>">
-                <div class="form-group" style="margin-bottom: 0;">
-                    <label class="form-label">Product Name</label>
-                    <input class="form-control" type="text" name="product_name" required value="<?php echo sanitize($editItem['product_name'] ?? ''); ?>" placeholder="Enter product name">
-                </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                    <label class="form-label">Category</label>
-                    <select class="form-select" name="category_id" required>
-                        <option value="">Select category</option>
-                        <?php foreach ($categories as $cat): ?>
-                            <option value="<?php echo $cat['category_id']; ?>" <?php echo isset($editItem['category_id']) && (int)$editItem['category_id'] === (int)$cat['category_id'] ? 'selected' : ''; ?>>
-                                <?php echo sanitize($cat['category_name']); ?>
-                            </option>
-                        <?php endforeach; ?>
-                    </select>
-                </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                    <label class="form-label">Price</label>
-                    <input class="form-control" type="number" step="0.01" min="0" name="price" required value="<?php echo $editItem['price'] ?? '0'; ?>" placeholder="0.00">
-                </div>
-                
-
-                <div class="form-group" style="display: flex; gap: var(--spacing-md); align-items: flex-end; margin-bottom: 0;">
-                    <button class="btn btn-primary" type="submit">
-                        <i class="bi bi-<?php echo $editItem ? 'check-circle' : 'plus-circle'; ?>"></i>
-                        <?php echo $editItem ? 'Update Product' : 'Add Product'; ?>
-                    </button>
-                    <?php if ($editItem): ?>
-                        <a class="btn btn-secondary" href="index.php?page=products">Cancel</a>
-                    <?php endif; ?>
-                </div>
-            </form>
+    <div class="mb-3">
+        <div class="btn-group">
+            <a href="index.php?page=products&view=active" class="btn <?php echo $viewStatus === 'active' ? 'btn-primary' : 'btn-outline-primary'; ?>">Active Products</a>
+            <a href="index.php?page=products&view=archived" class="btn <?php echo $viewStatus === 'archived' ? 'btn-primary' : 'btn-outline-primary'; ?>">Archived/Hidden Products</a>
         </div>
     </div>
 
     <div class="card">
-        <div class="card-header">
-            <i class="bi bi-list-ul"></i> All Products
+        <div class="card-header bg-white">
+            <i class="bi bi-list-ul"></i> <?php echo ucfirst($viewStatus); ?> Products
         </div>
         <div class="card-body" style="padding: 0;">
             <div class="table-container">
-                <table class="table table-hover align-middle">
+                <table class="table table-hover align-middle" id="productsTable">
                     <thead>
                         <tr>
-                       
                             <th>Name</th>
-                            <th>Category</th>
+                            <th width="200">
+                                <select id="catFilter" class="form-select form-select-sm fw-bold border-primary" onchange="filterProducts()">
+                                    <option value="all">Category (All)</option>
+                                    <?php foreach ($unique_cats as $cat): ?>
+                                        <option value="<?php echo sanitize($cat); ?>"><?php echo sanitize($cat); ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </th>
                             <th>Price</th>
                             <th>Stock</th>
-                            <th>Created</th>
-                            <th class="text-end">Actions</th>
+                            <th>Status</th>
+                            <th class="text-center">Actions</th>
                         </tr>
                     </thead>
                     <tbody>
                         <?php if (empty($products)): ?>
                             <tr>
-                                <td colspan="7" class="text-center text-muted" style="padding: var(--spacing-2xl);">
-                                    <i class="bi bi-inbox" style="font-size: var(--font-size-3xl); display: block; margin-bottom: var(--spacing-md); opacity: 0.5;"></i>
-                                    No products found. Add your first product above.
+                                <td colspan="6" class="text-center text-muted" style="padding: 3rem;">
+                                    <i class="bi bi-inbox d-block mb-2" style="font-size: 2rem;"></i>
+                                    No <?php echo $viewStatus; ?> products found.
                                 </td>
                             </tr>
                         <?php else: ?>
-                            <?php foreach ($products as $p): ?>
-                                <tr>
-                                 
-                                    <td><strong><?php echo sanitize($p['product_name']); ?></strong></td>
-                                    <td><?php echo sanitize($p['category_name']); ?></td>
-                                    <td><strong>$<?php echo number_format($p['price'], 2); ?></strong></td>
+                            <?php foreach ($products as $p):
+                                $catIsArchived = ($p['cat_status'] === 'archived');
+                                $prodIsArchived = ($p['status'] === 'archived');
+                            ?>
+                                <tr class="product-row"
+                                    data-category="<?php echo sanitize($p['category_name']); ?>"
+                                    style="<?php echo ($catIsArchived || $prodIsArchived) ? 'opacity: 0.7; background-color: #fcfcfc;' : ''; ?>">
                                     <td>
-                                        <?php 
-                                        // Ensure stock display is never negative
-                                        $displayStock = max(0, $p['stock']);
-                                        ?>
-                                        <span style="padding: 4px 8px; border-radius: var(--radius-sm); background: <?php echo $displayStock > 10 ? 'var(--success-light)' : 'var(--warning-light)'; ?>; color: <?php echo $displayStock > 10 ? '#065f46' : '#92400e'; ?>; font-weight: 600;">
-                                            <?php echo $displayStock; ?>
+                                        <strong><?php echo sanitize($p['product_name']); ?></strong>
+                                        <?php if ($catIsArchived): ?>
+                                            <br><small class="text-danger" style="font-size: 0.75rem;">
+                                                <i class="bi bi-lock-fill"></i> Category Archived
+                                            </small>
+                                        <?php endif; ?>
+                                    </td>
+                                    <td><span class="badge bg-light text-dark border"><?php echo sanitize($p['category_name']); ?></span></td>
+                                    <td>$<?php echo number_format($p['price'], 2); ?></td>
+                                    <td>
+                                        <span class="badge <?php echo ($p['stock'] < $p['low_stock_threshold']) ? 'bg-danger' : 'bg-success'; ?>">
+                                            <?php echo $p['stock']; ?>
                                         </span>
                                     </td>
-                                    <td><?php echo date('M d, Y', strtotime($p['created_at'])); ?></td>
-                                    <td class="text-end">
+                                    <td>
+                                        <span class="badge <?php echo $prodIsArchived ? 'bg-warning' : 'bg-info'; ?>">
+                                            <?php echo $p['status']; ?>
+                                        </span>
+                                    </td>
+                                    <td class="text-center">
                                         <a class="btn btn-sm btn-outline-secondary" href="index.php?page=products&edit=<?php echo $p['product_id']; ?>">
-                                            <i class="bi bi-pencil"></i> Edit
+                                            <i class="bi bi-pencil"></i> Edit Info
                                         </a>
-                                        <a class="btn btn-sm btn-outline-danger" href="index.php?page=products&delete=<?php echo $p['product_id']; ?>" onclick="return confirm('Are you sure you want to delete this product?');">
-                                            <i class="bi bi-trash"></i> Delete
-                                        </a>
+
+                                        <?php if ($catIsArchived): ?>
+                                            <button class="btn btn-sm btn-secondary" style="cursor: not-allowed;" onclick="alert('Restore the category first.');">
+                                                <i class="bi bi-slash-circle"></i>
+                                            </button>
+                                        <?php else: ?>
+                                            <a class="btn btn-sm <?php echo $prodIsArchived ? 'btn-success' : 'btn-outline-warning'; ?>"
+                                               href="index.php?page=products&toggle_status=<?php echo $p['product_id']; ?>"
+                                               onclick="return confirm('Change status?');">
+                                                <i class="bi bi-<?php echo $prodIsArchived ? 'arrow-counterclockwise' : 'archive'; ?>"></i>
+                                                <?php echo $prodIsArchived ? 'Restore' : 'Archive'; ?>
+                                            </a>
+                                        <?php endif; ?>
                                     </td>
                                 </tr>
                             <?php endforeach; ?>
@@ -188,3 +161,23 @@ $products = $conn->query('
         </div>
     </div>
 </main>
+
+<script>
+function filterProducts() {
+    // Get the selected category value
+    const catValue = document.getElementById('catFilter').value.toLowerCase();
+    const rows = document.querySelectorAll('.product-row');
+
+    rows.forEach(row => {
+        // Read the category from the data-category attribute we added to the <tr>
+        const rowCat = row.getAttribute('data-category').toLowerCase();
+
+        // Show row if "All" is selected OR if the category matches exactly
+        if (catValue === 'all' || rowCat === catValue) {
+            row.style.display = '';
+        } else {
+            row.style.display = 'none';
+        }
+    });
+}
+</script>

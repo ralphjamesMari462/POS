@@ -116,3 +116,38 @@ function redirect_if_unauthorized($page)
         exit;
     }
 }
+
+/**
+ * If the current session user is inactive, log them out immediately.
+ * This prevents access even if they still have an active session.
+ */
+function enforce_active_account(mysqli $conn)
+{
+    if (empty($_SESSION['user_id'])) {
+        return;
+    }
+
+    $userId = (int)$_SESSION['user_id'];
+    if ($userId <= 0) {
+        return;
+    }
+
+    $stmt = $conn->prepare("SELECT status FROM users WHERE user_id = ? LIMIT 1");
+    if (!$stmt) {
+        return; // fail open if DB hiccups; login guard still blocks
+    }
+
+    $stmt->bind_param('i', $userId);
+    $stmt->execute();
+    $row = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+
+    $status = $row['status'] ?? 'active';
+    if ($status !== 'active') {
+        // Clear auth but keep session for flash message
+        unset($_SESSION['user_id'], $_SESSION['username'], $_SESSION['user_role'], $_SESSION['user']);
+        flash('error', 'Account deactivated.');
+        header('Location: index.php?page=login');
+        exit;
+    }
+}

@@ -1,20 +1,26 @@
 <?php
 // Inventory transactions in/out and stock sync.
-$products = $conn->query('SELECT product_id, product_name FROM products ORDER BY product_name')->fetch_all(MYSQLI_ASSOC);
+$products = $conn->query("SELECT product_id, product_name FROM products WHERE status = 'active' ORDER BY product_name")->fetch_all(MYSQLI_ASSOC);
 $suppliers = $conn->query('SELECT supplier_id, supplier_name FROM suppliers ORDER BY supplier_name')->fetch_all(MYSQLI_ASSOC);
 
+/**
+ * LOGIC: Handle Manual Inventory Adjustments
+ */
 if (is_post()) {
     $productId = (int)($_POST['product_id'] ?? 0);
     $supplierId = $_POST['supplier_id'] !== '' ? (int)$_POST['supplier_id'] : null;
     $qty = (int)($_POST['quantity'] ?? 0);
     $type = $_POST['transaction_type'] === 'out' ? 'out' : 'in';
+    $unitPrice = !empty($_POST['unit_price']) ? (float)$_POST['unit_price'] : null;
+    $expectedDelivery = !empty($_POST['expected_delivery_date']) ? $_POST['expected_delivery_date'] : null;
+    $status = $_POST['status'] ?? 'Completed'; // Manual entries usually default to Completed
 
     if ($productId === 0 || $qty <= 0) {
         flash('error', 'Product and positive quantity required.');
     } else {
         // Insert transaction
-        $stmt = $conn->prepare('INSERT INTO inventory_transactions (product_id, supplier_id, quantity, transaction_type) VALUES (?,?,?,?)');
-        $stmt->bind_param('iiis', $productId, $supplierId, $qty, $type);
+        $stmt = $conn->prepare("INSERT INTO inventory_transactions (product_id, supplier_id, quantity, transaction_type, unit_price, expected_delivery_date, status) VALUES (?,?,?,?,?,?,?)");
+        $stmt->bind_param('iiisdss', $productId, $supplierId, $qty, $type, $unitPrice, $expectedDelivery, $status);
         $stmt->execute();
 
         // Update stock
@@ -27,103 +33,92 @@ if (is_post()) {
     exit;
 }
 
-$transactions = $conn->query('
-    SELECT it.*, p.product_name, s.supplier_name
+/**
+ * FETCH DATA: Manual Transactions ONLY
+ * Removed the UNION ALL connection to Purchase Orders.
+ */
+$query = "
+    SELECT
+        it.transaction_id,
+        p.product_name,
+        s.supplier_name,
+        it.quantity,
+        it.transaction_type,
+        it.expected_delivery_date,
+        it.status,
+        it.transaction_date as activity_date
     FROM inventory_transactions it
     JOIN products p ON p.product_id = it.product_id
     LEFT JOIN suppliers s ON s.supplier_id = it.supplier_id
-    ORDER BY it.transaction_id DESC
+    ORDER BY it.transaction_date DESC
     LIMIT 50
-')->fetch_all(MYSQLI_ASSOC);
+";
+
+$transactions = $conn->query($query)->fetch_all(MYSQLI_ASSOC);
 ?>
-<main>
-    <div class="page-header">
+
+<main class="container-fluid py-4">
+    <div class="page-header mb-4">
         <h1 class="page-title">Inventory Transactions</h1>
-        <p class="page-subtitle">Track stock movements in and out</p>
+        <p class="text-muted">Tracking Manual Stock Adjustments (In/Out)</p>
     </div>
 
-    <div class="card mb-4">
-        <div class="card-header">
-            <i class="bi bi-plus-circle"></i> Record New Transaction
+    <div class="card shadow-sm border-0">
+        <div class="card-header bg-white py-3 border-bottom">
+            <h5 class="mb-0 fw-bold"><i class="bi bi-clock-history me-2"></i>Recent Activity Log</h5>
         </div>
-        <div class="card-body">
-            <form method="post" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--spacing-lg); align-items: flex-end;">
-                <div class="form-group" style="margin-bottom: 0;">
-                    <label class="form-label">Product</label>
-                    <select class="form-select" name="product_id" required>
-                        <option value="">Select product</option>
-                        <?php foreach ($products as $p): ?>
-                            <option value="<?php echo $p['product_id']; ?>"><?php echo sanitize($p['product_name']); ?></option>
-                        <?php endforeach; ?>
-                    </select>
-                </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                    <label class="form-label">Supplier (for IN only)</label>
-                    <select class="form-select" name="supplier_id">
-                        <option value="">None</option>
-                        <?php foreach ($suppliers as $s): ?>
-                            <option value="<?php echo $s['supplier_id']; ?>"><?php echo sanitize($s['supplier_name']); ?></option>
-                        <?php endforeach; ?>
-                    </select>
-                </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                    <label class="form-label">Quantity</label>
-                    <input class="form-control" type="number" name="quantity" min="1" required placeholder="Enter quantity">
-                </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                    <label class="form-label">Transaction Type</label>
-                    <select class="form-select" name="transaction_type">
-                        <option value="in">Stock In</option>
-                        <option value="out">Stock Out</option>
-                    </select>
-                </div>
-                <div class="form-group" style="display: flex; align-items: flex-end; margin-bottom: 0;">
-                    <button class="btn btn-primary w-100" type="submit">
-                        <i class="bi bi-check-circle"></i> Record Transaction
-                    </button>
-                </div>
-            </form>
-        </div>
-    </div>
-
-    <div class="card">
-        <div class="card-header">
-            <i class="bi bi-list-ul"></i> Recent Transactions (Last 50)
-        </div>
-        <div class="card-body" style="padding: 0;">
-            <div class="table-container">
-                <table class="table table-hover align-middle">
-                    <thead>
+        <div class="card-body p-0">
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead class="table-light">
                         <tr>
-                            <th>ID</th>
-                            <th>Product</th>
-                            <th>Supplier</th>
+                            <th class="ps-4">Product Name</th>
+                            <th>Supplier / Source</th>
                             <th>Quantity</th>
-                            <th>Type</th>
-                            <th>Date</th>
+                            <th>Action Type</th>
+
+                            <th class="pe-4 text-end">Activity Date</th>
                         </tr>
                     </thead>
                     <tbody>
                         <?php if (empty($transactions)): ?>
-                            <tr>
-                                <td colspan="6" class="text-center text-muted" style="padding: var(--spacing-2xl);">
-                                    <i class="bi bi-inbox" style="font-size: var(--font-size-3xl); display: block; margin-bottom: var(--spacing-md); opacity: 0.5;"></i>
-                                    No transactions found. Record your first transaction above.
-                                </td>
-                            </tr>
+                        <tr>
+                            <td colspan="6" class="text-center text-muted" style="padding: 60px;">
+                                <i class="bi bi-inbox fs-1 d-block mb-2"></i>
+                                No manual transactions found.
+                            </td>
+                        </tr>
                         <?php else: ?>
                             <?php foreach ($transactions as $t): ?>
                                 <tr>
-                                    <td><?php echo $t['transaction_id']; ?></td>
-                                    <td><strong><?php echo sanitize($t['product_name']); ?></strong></td>
-                                    <td><?php echo sanitize($t['supplier_name'] ?: '—'); ?></td>
-                                    <td><strong><?php echo $t['quantity']; ?></strong></td>
+                                    <td class="ps-4">
+                                        <span class="fw-bold"><?php echo sanitize($t['product_name']); ?></span>
+                                    </td>
                                     <td>
-                                        <span style="padding: 4px 10px; border-radius: var(--radius-sm); font-weight: 600; font-size: var(--font-size-xs); text-transform: uppercase; background: <?php echo $t['transaction_type'] === 'in' ? 'var(--success-light)' : 'var(--danger-light)'; ?>; color: <?php echo $t['transaction_type'] === 'in' ? '#065f46' : '#991b1b'; ?>;">
-                                            <?php echo strtoupper($t['transaction_type']); ?>
+                                        <span class="text-muted small">
+                                            <?php echo sanitize($t['supplier_name'] ?: '-'); ?>
                                         </span>
                                     </td>
-                                    <td><?php echo date('M d, Y H:i', strtotime($t['transaction_date'])); ?></td>
+                                    <td>
+                                        <span class="badge rounded-pill bg-light text-dark border">
+                                            <?php echo $t['quantity']; ?>
+                                        </span>
+                                    </td>
+                                    <td>
+                                        <span style="padding: 5px 12px; border-radius: 6px; font-weight: 700; font-size: 11px; text-transform: uppercase;
+                                            background: <?php echo $t['transaction_type'] === 'in' ? '#dcfce7' : '#fee2e2'; ?>;
+                                            color: <?php echo $t['transaction_type'] === 'in' ? '#166534' : '#991b1b'; ?>;">
+                                            <i class="bi bi-arrow-<?php echo $t['transaction_type'] === 'in' ? 'up-right' : 'down-left'; ?> me-1"></i>
+                                            STOCK <?php echo $t['transaction_type']; ?>
+                                        </span>
+                                    </td>
+
+                                    <td class="pe-4 text-end">
+                                        <span class="text-muted small">
+                                            <?php echo date('M d, Y', strtotime($t['activity_date'])); ?><br>
+                                            <span class="text-opacity-50"><?php echo date('H:i A', strtotime($t['activity_date'])); ?></span>
+                                        </span>
+                                    </td>
                                 </tr>
                             <?php endforeach; ?>
                         <?php endif; ?>

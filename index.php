@@ -16,10 +16,15 @@ if (!is_logged_in() && !in_array($currentPage, $publicPages, true)) {
     exit;
 }
 
+// If a user is deactivated while logged in, force logout.
+if (is_logged_in() && !in_array($currentPage, $publicPages, true)) {
+    enforce_active_account($conn);
+}
+
 // Define role-based permissions
 $rolePermissions = [
     'admin' => ['dashboard', 'categories', 'products', 'suppliers', 'customers',
-                'inventory', 'sales', 'reports', 'users'],
+                'inventory', 'stock_transfer', 'purchase_order', 'sales', 'reports', 'users'],
     'cashier' => ['dashboard', 'products', 'customers', 'sales']
 
 ];
